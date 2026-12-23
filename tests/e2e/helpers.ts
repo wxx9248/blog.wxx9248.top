@@ -53,6 +53,8 @@ export async function expectNoHorizontalOverflow(page: Page): Promise<void> {
 }
 
 export async function expectAccessible(page: Page): Promise<void> {
+  // After a click, the page can have its content before its stylesheets
+  await page.waitForLoadState("load");
   const { violations } = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
     .analyze();

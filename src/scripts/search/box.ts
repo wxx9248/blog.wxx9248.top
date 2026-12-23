@@ -77,23 +77,28 @@ async function setUp(form: HTMLFormElement): Promise<void> {
     return;
   }
 
-  input.addEventListener("input", async () => {
+  const search = async (): Promise<void> => {
     const term = input.value.trim();
-    const search = await engine.debouncedSearch(
+    const response = await engine.debouncedSearch(
       term,
       { filters: { lang } },
       debounceMilliseconds
     );
     // Null means a newer keystroke superseded this search
-    if (!search) {
+    if (!response) {
       return;
     }
     const found = await Promise.all(
-      search.results.map((result) => result.data())
+      response.results.map((result) => result.data())
     );
     results.replaceChildren(...found.map(renderResult));
     status.textContent = term && !found.length ? noResults : "";
-  });
+  };
+  input.addEventListener("input", search);
+  // The reader may have typed while the engine was loading
+  if (input.value) {
+    await search();
+  }
 }
 
 for (const form of document.querySelectorAll<HTMLFormElement>(

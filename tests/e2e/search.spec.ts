@@ -27,6 +27,24 @@ test.describe("search", () => {
     await expect(page.locator("[data-search-results] li")).toHaveCount(0);
   });
 
+  test("searches for text typed before the index loads", async ({ page }) => {
+    const typed = Promise.withResolvers<void>();
+    await page.route("**/pagefind/pagefind.js", async (route) => {
+      await typed.promise;
+      await route.continue();
+    });
+    await page.goto("/zh/search/", { waitUntil: "commit" });
+    await page
+      .getByRole("searchbox", { name: t("zh", "nav.search") })
+      .fill(samplePost.tag);
+    typed.resolve();
+    await expect(
+      page
+        .locator("[data-search-results] li")
+        .filter({ hasText: samplePost.title })
+    ).toBeVisible();
+  });
+
   test("opens with / and focuses the input", async ({ page }) => {
     await page.goto("/zh/");
     await page.keyboard.press("/");
