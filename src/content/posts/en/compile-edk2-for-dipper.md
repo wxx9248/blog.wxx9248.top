@@ -2,6 +2,7 @@
 title: Trying to Build UEFI Firmware for the Xiaomi Mi 8
 date: 2020-02-19
 tags: [EDK, ARM64]
+translatedFrom: zh
 ---
 
 ## 0x00 Preface

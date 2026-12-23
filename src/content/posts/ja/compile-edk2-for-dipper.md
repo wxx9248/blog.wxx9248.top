@@ -2,6 +2,7 @@
 title: Xiaomi Mi 8のUEFIファームウェアをビルドしてみる
 date: 2020-02-19
 tags: [EDK, ARM64]
+translatedFrom: zh
 ---
 
 ## 0x00 はじめに

@@ -2,6 +2,7 @@
 title: Building FFmpeg Static Libraries with MinGW and the MSVC Toolchain
 date: 2019-07-25
 tags: [FFmpeg]
+translatedFrom: zh
 ---
 
 A project I've been working on recently needs `FFmpeg` static libraries,\

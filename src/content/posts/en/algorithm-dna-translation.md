@@ -2,6 +2,7 @@
 title: ZSTUOJ - DNA Translation
 date: 2019-11-09
 tags: [C]
+translatedFrom: zh
 ---
 
 ## 0x00 Chit-Chat

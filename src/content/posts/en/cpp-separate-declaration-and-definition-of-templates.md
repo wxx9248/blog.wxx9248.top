@@ -2,6 +2,7 @@
 title: C++ - Separating Template Declarations and Definitions
 date: 2020-03-20
 tags: [C++, generic programming]
+translatedFrom: zh
 ---
 
 ## 0x00 Preface

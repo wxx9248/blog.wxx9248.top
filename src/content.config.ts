@@ -1,5 +1,6 @@
 import { defineCollection } from "astro:content";
 import { glob } from "astro/loaders";
+import { locales } from "@/i18n/locales";
 import { z } from "astro/zod";
 
 const posts = defineCollection({
@@ -14,6 +15,7 @@ const posts = defineCollection({
     draft: z.boolean().default(false),
     tags: z.array(z.string().trim().nonempty()).default([]),
     title: z.string(),
+    translatedFrom: z.enum(locales).optional(),
     updated: z.coerce.date().optional()
   })
 });

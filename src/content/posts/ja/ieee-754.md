@@ -2,6 +2,7 @@
 title: 浮動小数点数の規格：IEEE 754について
 date: 2021-07-16
 tags: [浮動小数点数, IEEE 754]
+translatedFrom: zh
 ---
 
 ## 0x00 はじめに

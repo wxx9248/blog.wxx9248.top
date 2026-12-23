@@ -32,6 +32,7 @@ date: YYYY-MM-DD # required
 updated: YYYY-MM-DD # optional, shown on the post
 description: One-line summary # optional; otherwise the first paragraph is used
 tags: [tag-one, tag-two] # optional
+translatedFrom: en # translations only: the language of the original
 draft: true # optional; drafts appear in `pnpm dev` only
 ---
 ```
@@ -65,6 +66,8 @@ Inside a post:
 ## Adding a translation
 
 Give the translation the same file name in another language folder, e.g. `src/content/posts/<other-lang>/<slug>.mdx`. The versions then link to each other automatically ("also: …" under the title, the language switcher, and `hreflang` for search engines). Untranslated posts simply don't appear in other languages.
+
+Set `translatedFrom` in the translation to the original's language (`en`, `zh` or `ja`), and leave it out of the original. The translation then shows a "translated from: …" link under its title. The build fails if the original is missing, is a draft, or is itself a translation.
 
 ## Writing a widget
 

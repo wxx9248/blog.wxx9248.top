@@ -18,6 +18,7 @@ export const en = {
   "post.noTranslation": "no {lang} translation",
   "post.older": "older",
   "post.readingTime": "{minutes} min",
+  "post.translatedFrom": "translated from:",
   "post.updated": "updated {date}",
   "redirect.choose": "choose a language",
   "search.devNotice": "search works after a build (pnpm build && pnpm preview)",

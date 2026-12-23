@@ -2,6 +2,7 @@
 title: Setting Up a Private CA System
 date: 2021-07-27
 tags: [SSL/TLS, CA, digital certificates, OpenSSL]
+translatedFrom: zh
 ---
 
 ## 0x00 Preface

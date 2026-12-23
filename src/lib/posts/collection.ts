@@ -1,5 +1,10 @@
 import { type CollectionEntry, getCollection } from "astro:content";
-import { type PostLocation, findTranslations, parsePostId } from "./graph";
+import {
+  type PostLocation,
+  checkTranslationSources,
+  findTranslations,
+  parsePostId
+} from "./graph";
 import { type TagGroup, collectTags } from "./tags";
 import { byteSize, excerpt, readingMinutes } from "./text";
 import type { Locale } from "@/i18n/locales";
@@ -72,6 +77,13 @@ export async function postStaticPaths(): Promise<
   { params: { lang: Locale; slug: string }; props: { post: Post } }[]
 > {
   const posts = await getAllPosts();
+  checkTranslationSources(
+    posts.map(({ data, lang, slug }) => ({
+      lang,
+      slug,
+      translatedFrom: data.translatedFrom
+    }))
+  );
   return posts.map((post) => ({
     params: { lang: post.lang, slug: post.slug },
     props: { post }

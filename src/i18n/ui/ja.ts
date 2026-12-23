@@ -19,6 +19,7 @@ export const ja = {
   "post.noTranslation": "{lang}版はありません",
   "post.older": "古い記事",
   "post.readingTime": "{minutes} 分",
+  "post.translatedFrom": "翻訳元：",
   "post.updated": "{date} 更新",
   "redirect.choose": "言語を選択",
   "search.devNotice": "検索はビルド後に使えます（pnpm build && pnpm preview）",

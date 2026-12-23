@@ -12,8 +12,17 @@ interface Props {
 
 const { post, translations } = Astro.props;
 const { lang } = post;
-const { date, tags, updated } = post.data;
-const translated = locales.filter((locale) => translations[locale]);
+const { date, tags, translatedFrom, updated } = post.data;
+const others = locales.filter(
+  (locale) => translations[locale] && locale !== translatedFrom
+);
+const languageLists = [
+  {
+    label: t(lang, "post.translatedFrom"),
+    languages: translatedFrom ? [translatedFrom] : []
+  },
+  { label: t(lang, "post.also"), languages: others }
+].filter(({ languages }) => languages.length);
 ---
 
 <p class="meta">
@@ -33,10 +42,10 @@ const translated = locales.filter((locale) => translations[locale]);
     </span>
   ) : null}
 </p>
-{translated.length ? (
-  <p class="also">
-    {t(lang, "post.also")}{" "}
-    {translated.map((locale) => (
+{languageLists.map(({ label, languages }) => (
+  <p class="languages">
+    {label}{" "}
+    {languages.map((locale) => (
       <a
         href={postUrl(locale, translations[locale] ?? post.slug)}
         hreflang={localeInfo[locale].htmlLang}
@@ -46,11 +55,11 @@ const translated = locales.filter((locale) => translations[locale]);
       </a>
     ))}
   </p>
-) : null}
+))}
 
 <style>
   .meta,
-  .also {
+  .languages {
     display: flex;
     flex-wrap: wrap;
     gap: 0 1ch;

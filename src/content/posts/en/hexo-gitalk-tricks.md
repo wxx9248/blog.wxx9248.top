@@ -2,6 +2,7 @@
 title: Setting Up Gitalk Comments on Hexo
 date: 2020-02-20
 tags: [Hexo, Gitalk]
+translatedFrom: zh
 ---
 
 ## 0x00 Preface

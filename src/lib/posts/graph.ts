@@ -5,6 +5,15 @@ export interface PostLocation {
   slug: string;
 }
 
+export interface TranslatablePost extends PostLocation {
+  // The original's language; unset on the original itself
+  translatedFrom?: Locale;
+}
+
+export class TranslationSourceError extends Error {
+  override name = "TranslationSourceError";
+}
+
 export interface Neighbors<T> {
   newer?: T;
   older?: T;
@@ -33,6 +42,36 @@ export function findTranslations(
       .filter((other) => other.slug === post.slug && other.lang !== post.lang)
       .map((other) => [other.lang, other.slug])
   );
+}
+
+/**
+ * Rejects a translation whose original is missing, is the post itself, or is
+ * a translation too, since the page links to the original.
+ */
+export function checkTranslationSources(
+  all: readonly TranslatablePost[]
+): void {
+  for (const { lang, slug, translatedFrom } of all) {
+    if (translatedFrom) {
+      const label = `Post "${lang}/${slug}" has translatedFrom: ${translatedFrom}`;
+      if (translatedFrom === lang) {
+        throw new TranslationSourceError(`${label}, which is its own language`);
+      }
+      const original = all.find(
+        (other) => other.slug === slug && other.lang === translatedFrom
+      );
+      if (!original) {
+        throw new TranslationSourceError(
+          `${label}, but "${translatedFrom}/${slug}" doesn't exist or is a draft`
+        );
+      }
+      if (original.translatedFrom) {
+        throw new TranslationSourceError(
+          `${label}, but that post is itself translated from ${original.translatedFrom}`
+        );
+      }
+    }
+  }
 }
 
 export function adjacent<T>(

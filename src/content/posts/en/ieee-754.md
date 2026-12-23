@@ -2,6 +2,7 @@
 title: "A Look at the Floating-Point Standard: IEEE 754"
 date: 2021-07-16
 tags: [floating point, IEEE 754]
+translatedFrom: zh
 ---
 
 ## 0x00 Preface

@@ -2,6 +2,7 @@
 title: NGINX autoindexモジュールのWindowsでの文字コード問題を根本的に解決する
 date: 2021-08-17
 tags: [NGINX, 文字コード, Windows, C, Bugfix]
+translatedFrom: zh
 ---
 
 ## 0x00 はじめに

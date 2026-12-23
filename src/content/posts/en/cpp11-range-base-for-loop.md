@@ -2,6 +2,7 @@
 title: C++11 New Features - Range-Based for Loops
 date: 2019-07-02
 tags: [C++]
+translatedFrom: zh
 ---
 
 C++11 adds a new loop form: the range-based for loop.\

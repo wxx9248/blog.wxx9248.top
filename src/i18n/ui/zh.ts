@@ -19,6 +19,7 @@ export const zh = {
   "post.noTranslation": "暂无{lang}版本",
   "post.older": "更早的文章",
   "post.readingTime": "{minutes} 分钟",
+  "post.translatedFrom": "译自：",
   "post.updated": "更新于 {date}",
   "redirect.choose": "选择语言",
   "search.devNotice": "构建后才能搜索（pnpm build && pnpm preview）",

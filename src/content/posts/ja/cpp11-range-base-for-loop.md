@@ -2,6 +2,7 @@
 title: C++11の新機能 - 範囲for文
 date: 2019-07-02
 tags: [C++]
+translatedFrom: zh
 ---
 
 C++11では、新しいループの形式として範囲for文が追加されました。\

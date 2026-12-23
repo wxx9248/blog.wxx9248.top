@@ -2,6 +2,7 @@
 title: MinGWとMSVCツールチェーンでFFmpegの静的ライブラリをビルドする
 date: 2019-07-25
 tags: [FFmpeg]
+translatedFrom: zh
 ---
 
 最近書いているプロジェクトで`FFmpeg`の静的ライブラリが必要になりましたが、\

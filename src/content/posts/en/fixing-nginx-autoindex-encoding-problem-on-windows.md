@@ -2,6 +2,7 @@
 title: Fixing the NGINX autoindex Encoding Problem on Windows for Good
 date: 2021-08-17
 tags: [NGINX, encoding, Windows, C, Bugfix]
+translatedFrom: zh
 ---
 
 ## 0x00 Preface

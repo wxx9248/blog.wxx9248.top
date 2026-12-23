@@ -1,4 +1,9 @@
-import { adjacent, findTranslations, parsePostId } from "@/lib/posts/graph";
+import {
+  adjacent,
+  checkTranslationSources,
+  findTranslations,
+  parsePostId
+} from "@/lib/posts/graph";
 import { describe, expect, it } from "vitest";
 
 describe("parsePostId", () => {
@@ -33,6 +38,45 @@ describe("findTranslations", () => {
 
   it("returns nothing for a post without translations", () => {
     expect(findTranslations(all, { lang: "ja", slug: "other" })).toEqual({});
+  });
+});
+
+describe("checkTranslationSources", () => {
+  const original = { lang: "zh", slug: "modulo" } as const;
+
+  it("accepts translations of an original", () => {
+    expect(() =>
+      checkTranslationSources([
+        original,
+        { lang: "en", slug: "modulo", translatedFrom: "zh" },
+        { lang: "ja", slug: "modulo", translatedFrom: "zh" }
+      ])
+    ).not.toThrow();
+  });
+
+  it("rejects a post translated from its own language", () => {
+    expect(() =>
+      checkTranslationSources([{ ...original, translatedFrom: "zh" }])
+    ).toThrow(/own language/u);
+  });
+
+  it("rejects a missing original", () => {
+    expect(() =>
+      checkTranslationSources([
+        { lang: "zh", slug: "other" },
+        { lang: "en", slug: "modulo", translatedFrom: "zh" }
+      ])
+    ).toThrow(/"zh\/modulo" doesn't exist/u);
+  });
+
+  it("rejects a translation of a translation", () => {
+    expect(() =>
+      checkTranslationSources([
+        original,
+        { lang: "en", slug: "modulo", translatedFrom: "zh" },
+        { lang: "ja", slug: "modulo", translatedFrom: "en" }
+      ])
+    ).toThrow(/itself translated from zh/u);
   });
 });
 

@@ -2,6 +2,7 @@
 title: HexoでGitalkコメントシステムを構築する
 date: 2020-02-20
 tags: [Hexo, Gitalk]
+translatedFrom: zh
 ---
 
 ## 0x00 はじめに

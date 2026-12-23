@@ -2,6 +2,7 @@
 title: プライベートCAによる認証基盤を構築する
 date: 2021-07-27
 tags: [SSL/TLS, CA, 電子証明書, OpenSSL]
+translatedFrom: zh
 ---
 
 ## 0x00 はじめに
