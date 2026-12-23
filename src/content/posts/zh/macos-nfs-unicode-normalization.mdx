@@ -1,0 +1,97 @@
+---
+title: 访达藏了我半个NAS：macOS上NFS的Unicode规范化问题
+date: 2026-11-26
+tags: [macOS, NFS, Unicode, 编码]
+---
+
+import { Code } from "astro-expressive-code/components";
+import statNfdNames from "@/snippets/macos-nfs-unicode-normalization/stat_nfd_names.py?raw";
+
+## 0x00 太长不看
+
+我在Mac上通过NFSv4挂载了自己的Linux NAS，结果访达（Finder）悄悄漏掉了其中一大部分内容。我的媒体库里有很多收藏在访达里根本不出现，而`ls`能把它们全部列出来。
+
+原因是Unicode规范化。Linux这边用NFC存储文件名，而macOS在查找文件之前会先把路径名转换成NFD。于是用NFD进行的查找以“没有那个文件或目录”告终，访达就默默地丢掉了这些条目。
+
+只有文件名里含有可分解字符的条目才会受影响，例如带变音符号的拉丁字母（é、ë、ü），以及带浊点或半浊点的日文假名（ガ、ド、ズ、ブ、ぱ）。
+
+## 0x01 问题描述
+
+共享目录挂载时没有任何报错，`ls`也能显示所有文件，但是macOS的访达只显示文件夹里的一部分条目，而且乍一看，缺哪些完全是随机的。
+
+例如，有一个文件夹包含12个子文件夹。终端里能全部列出，而访达只显示了6个：
+
+| 文件夹名                         | 访达中是否显示            |
+| -------------------------------- | ------------------------- |
+| `BanG Dream!`                    | 是                        |
+| `ウマ娘`                         | 是                        |
+| `お兄ちゃんはおしまい！`         | 是                        |
+| `咲-Saki-`                       | 是                        |
+| `ヤニねこ`                       | 是                        |
+| `ぼっち・ざ・ろっく！`           | 是（以NFD存储，相当意外） |
+| `ガールズバンドクライ`           | 否                        |
+| `ガラスの花と壊す世界`           | 否                        |
+| `けものフレンズ`                 | 否                        |
+| `ブルーアーカイブ The Animation` | 否                        |
+| `小林さんちのメイドラゴン`       | 否                        |
+| `魔法少女まどか☆マギカ`          | 否                        |
+
+所有消失的名字里都含有浊音假名（ガ、ズ、ブ、ド、ど）。
+
+## 0x02 背景知识：NFC和NFD
+
+Unicode可以用两种方式编码字符：
+
+| 形式        | `ガ`的编码方式                  | UTF-8字节           |
+| ----------- | ------------------------------- | ------------------- |
+| NFC（组合） | U+30AC `ガ`                     | `E3 82 AC`          |
+| NFD（分解） | U+30AB `カ` + U+3099 组合用浊点 | `E3 82 AB E3 82 99` |
+
+两者在屏幕上看起来一样，但是底层的字节不同。
+
+Linux的文件系统（ext4、btrfs等）把文件名当作原始字节处理。程序写入什么字节，就存储什么字节，而实际上这几乎总是NFC。
+
+macOS历来偏好NFD。HFS+会强制把文件名转换成NFD的一个变体；大多数Cocoa应用用来把路径字符串转换成字节的`fileSystemRepresentation`（来自Foundation框架），产生的也是NFD。APFS会原样保留文件名，但是在匹配时忽略规范化形式，所以在本地磁盘上你永远不会注意到这些。
+
+但是到了NFS上，macOS客户端会把这些NFD字节直接发给Linux服务器，而后者是逐字节比较文件名的。
+
+## 0x03 验证猜想
+
+为了验证这一点，我取出服务器返回的每个名字，转换成NFD，然后通过NFS挂载点对它调用`stat()`：
+
+<Code code={statNfdNames} lang="python" />
+
+输出：
+
+```plain
+けものフレンズ: stat(NFD name) -> No such file or directory
+ガラスの花と壊す世界: stat(NFD name) -> No such file or directory
+ガールズバンドクライ: stat(NFD name) -> No such file or directory
+ブルーアーカイブ The Animation: stat(NFD name) -> No such file or directory
+小林さんちのメイドラゴン: stat(NFD name) -> No such file or directory
+魔法少女まどか☆マギカ: stat(NFD name) -> No such file or directory
+```
+
+这恰好就是访达隐藏的那六个文件夹。这也解释了为什么`ぼっち・ざ・ろっく！`含有浊音假名却仍然可见：这个文件夹可能是以前某个时候在Mac上创建的，所以它在服务器上本来就是以NFD存储的。
+
+## 0x04 有哪些解决方案
+
+### 把服务器上的文件名全部改成NFD
+
+```bash
+convmv -r -f utf8 -t utf8 --nfd --notest /storage/path
+```
+
+这样访达就满意了，但是为了一个客户端去改掉整台服务器上的所有文件名，并不是我想要的。而且之后在Linux这边新建的文件仍然以NFC存储，我还得定期重新转换。与此同时，那些按字节精确匹配文件名的Linux工具，例如脚本，或是对路径使用的`grep`，就轮到它们匹配失败了。另外，NFD存储起来占用的字节也更多。
+
+我选择在服务器上继续以NFC为标准形式，并把少数几个混进来的NFD名字改成了NFC，这样整个共享目录就统一成一种形式了。
+
+### 用SMB代替NFS
+
+macOS的SMB客户端能够正确处理NFC文件名，还可以很方便地把SMB连接挂载成文件系统（`smbfs`）：
+
+```plain
+//wxx9248@nas.local/storage on /Volumes/storage (smbfs, nodev, nosuid, mounted by wxx9248)
+```
+
+所以也就没有必要再用NFS了，毕竟在macOS上，SMB同样可以是“一等公民”。

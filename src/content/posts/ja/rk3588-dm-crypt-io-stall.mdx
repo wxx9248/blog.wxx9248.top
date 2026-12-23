@@ -1,0 +1,220 @@
+---
+title: RK3588のNASで起きたdm-cryptのI/Oストール
+date: 2026-11-26
+tags: [Linux, dm-crypt, RK3588, ARM64, パフォーマンス]
+---
+
+import { Code } from "astro-expressive-code/components";
+import commands from "@/snippets/rk3588-dm-crypt-io-stall/commands.sh?raw";
+import iostallProbe from "@/snippets/rk3588-dm-crypt-io-stall/iostall_probe.py?raw";
+import xtsBench from "@/snippets/rk3588-dm-crypt-io-stall/xts_bench.py?raw";
+
+## 0x00 要約
+
+私のRadxa ROCK 5 ITX（RK3588、OSはArmbian）では、LUKSで暗号化したUSBディスクとの間で大きなファイルをコピーすると、無関係なディスク（オンボードのeMMC）のI/Oが極端に遅くなりました。htopを見ると、1つのコアがカーネル時間100%に張り付いていました。
+
+調べてみると、dm-cryptはCPUのARMv8 AES命令（`xts-aes-ce`）ではなく、SoCのハードウェア暗号エンジン（`rk_crypto2`、ドライバ名は`xts-aes-rk2`）を使っていました。優先度はどちらも300で、同点の結果ハードウェアドライバのほうが選ばれていたのです。このLUKSボリュームは512バイトの暗号化セクタを使っており、セクタごとにハードウェアジョブと割り込みが1つずつ発生し、そのすべてが1つのカーネルスレッドを通ります。そのスレッドがCPU0に載りました。CPU0ではeMMCの割り込みハンドラも同じリアルタイム優先度で動いているため、ファイルシステムのI/O完了処理はその後ろで待たされることになりました。
+
+解決策は`blacklist rk_crypto2`と再起動です。
+
+## 0x01 環境
+
+| 項目         | 値                                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------------------ |
+| ボード       | Radxa ROCK 5 ITX、Rockchip RK3588（CPU0-3：Cortex-A55 @ 1.8 GHz、CPU4-7：Cortex-A76 @ 2.4 GHz）、メモリ24 GB |
+| OS/カーネル  | Armbian 26.11.3（Debian trixie）、`6.18.44-current-rockchip64`                                               |
+| `/`          | 8 GB eMMC（`mmcblk0`）、ext4                                                                                 |
+| `/data`      | Samsung 870 EVO 1 TB、SATA（PCIe経由のAHCI）、ext4                                                           |
+| `/storage`   | WD 22 TB HDD、SATA（2つ目のAHCIコントローラ）、ext4                                                          |
+| `/encrypted` | WD 2 TB 2.5インチUSB 3.0 HDD、LUKS2（dm-crypt、`aes-xts-plain64`）、ext4                                     |
+
+## 0x02 症状
+
+`/encrypted`から`/storage`へ大きなファイルをコピーすると、ほかのディスク、とくに`/`のI/Oがとても遅くなりました。htopでは1つのCPUがカーネル時間100%になっていました。コピーに関わる2台のディスクはどちらもeMMCとは関係がないのに、なぜ`/`へのアクセスが詰まるのでしょうか。
+
+## 0x03 調査
+
+### 何がどこにつながっているか
+
+`lsblk`によると、暗号化ボリュームはUSBディスク上にあります。`/proc/interrupts`と`/proc/irq/*/effective_affinity_list`を合わせて見ると、eMMC、USB、暗号エンジンの割り込みはすべてCPU0に届いていました：
+
+| IRQ | デバイス                                | 実際に処理するCPU |
+| --- | --------------------------------------- | ----------------- |
+| 62  | `mmc0`                                  | 0                 |
+| 121 | `xhci-hcd:usb1`                         | 0                 |
+| 177 | `rk-crypto`（ハードウェア暗号エンジン） | 0                 |
+| 147 | `ahci[0000:01:00.0]`（SSD）             | 2                 |
+| 160 | `ahci[0001:11:00.0]`（22 TB HDD）       | 5                 |
+
+2つのSATAコントローラはPCIeの先にあり、MSI（Message Signaled Interrupts。物理的な割り込み線ではなく、メモリへの書き込みで通知する方式）を使います。カーネルはこの種の割り込みを設定するとき、複数のCPUに分散させます。一方、SoCの内蔵デバイス（eMMC、USB、暗号エンジン）は、ARMの割り込みコントローラであるGICに物理的な割り込み線でつながっていて、LinuxはデフォルトでそのすべてをCPU0に送ります。irqbalanceも動いていないので、割り込みがほかのCPUへ移されることはありません。しかもCPU0は、A55のリトルコアの1つです。
+
+### dm-cryptはどのAES実装を使っているのか
+
+`/proc/crypto`には、`xts(aes)`の実装が3つ載っていました：
+
+```plain
+driver   : xts-aes-rk2      module : rk_crypto2   priority : 300   refcnt : 2   async : yes
+driver   : xts-aes-ce       module : kernel       priority : 300   refcnt : 2   async : no
+driver   : xts-aes-neonbs   module : kernel       priority : 250   refcnt : 1   async : no
+```
+
+そのうち2つが優先度300で並んでいます。dm-cryptがどちらを使ったのかは、カーネルログから分かります。`systemd-cryptsetup`がボリュームを開いたときのログがこちらです：
+
+```plain
+rk2-crypto fe370000.crypto: will run requests pump with realtime priority
+rk2-crypto fe370000.crypto: Register xts(aes) as xts-aes-rk2
+...
+systemd[1]: Starting systemd-cryptsetup@encrypted.service - Cryptography Setup for encrypted...
+rk2-crypto fe370000.crypto: Fallback for xts-aes-rk2 is xts-aes-ce
+```
+
+つまりdm-cryptはハードウェアエンジン上で動いていて、ARMv8 Crypto Extensionsのコードはそのフォールバックにすぎませんでした。
+
+同じログには、もう1つ気になる行があります。「will run requests pump with realtime priority」です。このドライバはカーネルの`crypto_engine`フレームワークを`rt = true`で使っており、エンジンごとにカーネルスレッドが1つ作られ、`SCHED_FIFO`に設定されます。`ps`でも確認できました：
+
+```plain
+  PID CLS RTPRIO PSR COMMAND
+  584  FF     50   1 fe370000.crypto-engine
+  106  FF     50   0 irq/62-mmc0          <- eMMC's threaded IRQ handler, pinned to CPU0
+```
+
+スケジューリングクラスも優先度も同じです。`SCHED_FIFO`では、実行可能な同じ優先度のタスクをプリエンプトすることはできません。
+
+### 手がかりになった割り込みカウンタ
+
+起動から5時間19分の時点で、`rk-crypto`の割り込みは47,034,026回発生していて、すべてCPU0上でした。
+
+暗号化ボリュームの論理ブロックサイズ（`/sys/block/dm-0/queue/logical_block_size`）は512バイトでした。つまり、このLUKS2ボリュームは512バイトの暗号化セクタを使っています。dm-cryptは暗号化セクタごとに暗号リクエストを1つ発行するので、ハードウェアエンジンの場合、512バイトごとにDMAジョブと完了割り込みが1つずつ発生します。
+
+4700万回の割り込み × 512バイトは、復号データにして約24 GBです。大きなコピー数回とバックグラウンドの読み込みを合わせた量としては妥当です。しかし、ごく普通の100 MB/sを出すには、エンジンは毎秒約20万件のジョブと割り込みを処理しなければなりません。これは維持できる頻度ではなく、後で出てくるスループットの問題をすでに示唆しています。
+
+### テスト1：読み込みのみ
+
+小さな計測スクリプトを書きました（付録B）。ベースライン、負荷、回復の3つのフェーズを順に実行し、1秒ごとに、`/proc/stat`からCPUごとの時間、`/proc/interrupts`からCPUごとの割り込み頻度、`/proc/*/task/*/stat`から最も忙しいスレッドを記録します。それと並行して、別のプロセスが`/`（eMMC）と`/data`（SSD、対照用）で4Kの`O_DIRECT`ランダムリードのレイテンシを測ります。
+
+負荷には、暗号化ディスク上の大きなファイルを`iflag=direct`付きの`dd`で`/dev/null`に読み込む処理を使いました。
+
+`/`のレイテンシに問題はありませんでした。p99はベースラインの0.66 msに対し、負荷中は0.45 msです。負荷中のほうがわずかに良いのは、`ondemand`ガバナーがCPUのクロックを上げるためです。`rk-crypto`の割り込みは毎秒約40,000回で、すべてCPU0上で発生し、CPU0は時間の約10%をハード割り込みに費やしていました。`fe370000.crypto-engine`スレッドは、終始CPU1の60～65%を使っていました。
+
+スループットは18.7 MB/sでした。40,000 × 512バイトは約20 MB/sなので、数字は合います。
+
+つまり、少なくとも今回は、復号だけでは`/`に影響は出ませんでした。
+
+### テスト2：実際のコピー
+
+2回目のテストでは、`/`と`/data`での4K `write + fdatasync`、`/`でのコールドなバッファードリード、ダーティメモリとライトバック中のメモリ、ディスクごとのスループットを計測項目に加えました。負荷は、暗号化USBディスクから22 TB HDDへの実際の`cp`を45秒間です。
+
+コピー開始から約12秒後、次のようになりました：
+
+```plain
+ t      | CPU0                      | hottest threads
+ 20.8s  | sy=  3 irq= 10 idle= 79   | fe370000.crypto-engine[cpu3] 68%
+ 21.8s  | sy=  3 irq= 10 idle= 72   | fe370000.crypto-engine[cpu3] 66%
+ 22.8s  | sy= 60 irq= 12 idle= 12   | fe370000.crypto-engine[cpu0] 68%, kworker/0:3H-mmc_complete[cpu0] 13%
+ 23.8s  | sy= 85 irq= 14 idle=  0   | fe370000.crypto-engine[cpu0] 68%, kworker/0:3H-mmc_complete[cpu0] 18%
+ ...    | (stays like this until the copy is stopped)
+```
+
+暗号エンジンのリクエストポンプ（request pump）スレッドがCPU3からCPU0に移り、コピーが終わるまでそこにとどまりました。それ以降、CPU0はsys 85%、irq 14%、idle 0%のままでした。eMMCの完了処理ワーカー（`kworker/0:3H-mmc_complete`）もCPU0に現れて時間を奪い合い、eMMCの割り込み頻度は毎秒約250回から約100回に落ちました。`/`での計測操作の1回1回に時間がかかるようになり、完了する回数が減ったためです。
+
+45秒の負荷フェーズ全体での計測レイテンシ（単位はms）は次のとおりです。そのうちおよそ後半は、エンジンのスレッドがCPU0で動いていました。
+
+| 計測項目                                             | ベースライン p50 / p90 / p99 / max | コピー中 p50 / p90 / p99 / max              |
+| ---------------------------------------------------- | ---------------------------------- | ------------------------------------------- |
+| `/` 4K O_DIRECTリード                                | 0.51 / 0.70 / 1.70 / 3.45          | 0.38 / **61.1** / **92.0** / **193.0**      |
+| `/` 64Kコールドバッファードリード                    | 0.57 / 1.17 / 1.78 / 3.29          | 0.05 / **20.5** / **22.1** / **173.9**      |
+| `/` 4K write + fdatasync                             | 3.15 / 4.08 / 4.71 / 4.71          | **20.6** / **40.9** / **142.0** / **153.9** |
+| `/data` 4K write + fdatasync（対照：SSD、IRQはCPU2） | 3.13 / 4.07 / 4.38 / 4.38          | 0.95 / 2.27 / 2.73 / 3.26                   |
+
+このデータから、ほかの可能性もいくつか除外できました。ダーティページのスロットリングは関係ありません。ダーティメモリは最大でも約430 MBで、`dirty_background_ratio`（10%）を大きく下回っており、HDDは短いバーストで書き出していました。そもそもコピー元からは約21 MB/sしか出ていません。対照のSSDは影響を受けていないので、システム全体のI/Oの問題でもありません。`/storage`はほとんどの時間アイドルだったので、コピー先のディスクの問題でもありません。
+
+問題がランダムに起きるように見えた理由も、これで説明がつきます。リクエストポンプのスレッドがCPU0に割り当てられている間だけ発生するのです。テスト1では、このスレッドがたまたまずっとCPU1にいました。
+
+### 2つのドライバのベンチマーク
+
+`AF_ALG`ソケットを使うと、ユーザー空間のプログラムからカーネルの暗号機能を利用でき、汎用のアルゴリズム名ではなく特定のドライバ名にバインドすることもできます。これで`xts-aes-ce`と`xts-aes-rk2`を直接比較できます（付録C）。A76コアの1つに固定したシングルスレッドで、AES-256-XTSを使った結果です：
+
+| リクエストサイズ | `xts-aes-ce`（CPU）                                                           | `xts-aes-rk2`（ハードウェア）                         |
+| ---------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------- |
+| 512 B            | ≥ 123 MB/s（240kリクエスト/秒、Pythonの呼び出しごとのオーバーヘッドで頭打ち） | **14.5 MB/s**（28kリクエスト/秒、約35 µs/リクエスト） |
+| 4 KiB            | 619 MB/s                                                                      | 614 MB/s                                              |
+| 64 KiB           | 1221 MB/s                                                                     | 1224 MB/s                                             |
+
+rk2の4Kと64Kの数字はCEとほぼ一致しています。これらのリクエストはドライバのソフトウェアフォールバックに回され、ハードウェアは使われていなかったと考えられます。
+
+## 0x04 解決策
+
+```sh
+echo 'blacklist rk_crypto2' | sudo tee /etc/modprobe.d/blacklist-rk-crypto2.conf
+sudo reboot
+```
+
+再起動後：
+
+```plain
+$ lsmod | grep rk_crypto            # nothing
+$ grep rk-crypto /proc/interrupts    # nothing
+$ awk 'BEGIN{RS="";FS="\n"} /name *: xts\(aes\)/' /proc/crypto | grep -E '^(driver|refcnt)'
+driver       : xts-aes-neonbs
+refcnt       : 1
+driver       : xts-aes-ce
+refcnt       : 2                     # in use by dm-crypt
+$ ps -eo pid,cls,psr,comm | grep kcryptd
+  375  TS   1 kworker/u32:49-kcryptd-253:0-1
+  376  TS   6 kworker/u32:50-kcryptd-253:0-1
+  ...  (normal CFS workers spread across CPUs)
+```
+
+## 0x05 結果の検証
+
+同じファイルと同じ計測項目で、同じテストをもう一度実行しました。
+
+スループット：
+
+|                                        | MB/s               |
+| -------------------------------------- | ------------------ |
+| 復号後、修正前（ハードウェアエンジン） | 18.7               |
+| 復号後、修正後（`xts-aes-ce`）         | 83.1 / 83.0（2回） |
+| 生の`/dev/sda1`                        | 88.4               |
+
+ボトルネックはUSBディスクに移り、復号のコストは約6%です。
+
+計測レイテンシ：
+
+| 計測項目                          | ベースライン p50 / p90 / p99 / max | コピー中 p50 / p90 / p99 / max |
+| --------------------------------- | ---------------------------------- | ------------------------------ |
+| `/` 4K O_DIRECTリード             | 0.63 / 0.80 / 1.55 / 2.20          | 0.43 / 0.52 / **0.83** / 5.45  |
+| `/` 64Kコールドバッファードリード | 1.06 / 1.46 / 3.12 / 3.72          | 0.84 / 1.12 / **1.52** / 2.26  |
+| `/` 4K write + fdatasync          | 3.94 / 5.28 / 6.39 / 6.39          | 1.02 / 2.69 / **3.27** / 4.01  |
+| `/data` 4K write + fdatasync      | 3.78 / 4.38 / 8.13 / 8.13          | 1.13 / 2.79 / 3.17 / 6.68      |
+
+`cp`が45秒間にコピーした量は、0.94 GB（約21 MB/s）から3.82 GB（約85 MB/s）に増えました。復号は`kcryptd`ワーカーがそれぞれ6～19%のCPUを使って行い、8コアすべてに分散しています。リアルタイムスレッドも、負荷の集中するコアもありません。コピー元が4倍速くなったためダーティメモリは最大で約2.1 GBに達し、22 TB HDDはそれを約280 MB/sのバーストで書き出しました。それでもスロットリングは起きず、`/`のレイテンシは低いままでした。
+
+## 付録A：使ったコマンド
+
+<Code code={commands} lang="sh" />
+
+生デバイスと復号後を比較するには、ファイル内のオフセットを生デバイスのオフセットに変換する必要があります。`filefrag -v <ファイル>`でエクステントの物理ブロック番号が分かるので、それに4096を掛け、LUKS2のデータオフセット（デフォルトは16 MiB）を足します。
+
+## 付録B：計測スクリプト
+
+このスクリプトは、ベースラインフェーズの後に負荷コマンドを開始し、負荷フェーズの後に停止して、1秒ごとのタイムラインとフェーズごとのレイテンシのパーセンタイルを出力します。冒頭の`IRQS`テーブルには、このボードの`/proc/interrupts`にあるIRQ番号を直接書き込んであるので、ほかのマシンでは書き換えてください。
+
+計測には3つの種類があります。`dread:<ファイル>`は4KのO_DIRECTランダムリードです。`bread:<ファイル>`は64Kの範囲を`posix_fadvise(DONTNEED)`でキャッシュから追い出してからバッファードリードを行うので、どのプロセスもmmapしていないファイルを使ってください。`wsync:<ディレクトリ>`は、そのディレクトリ内の一時ファイルに4Kの書き込み + `fdatasync`を行います。
+
+```sh
+# usage: iostall_probe.py BASE_S LOAD_S POST_S 'LOAD_CMD' NAME=KIND:PATH ...
+python3 iostall_probe.py 10 45 15 'cp /encrypted/<big file> /storage/<user>/.iostall-test/' \
+    root_dread=dread:/usr/lib/aarch64-linux-gnu/libLLVM.so.19.1 \
+    root_bread=bread:/usr/lib/firmware/<some large unmapped file> \
+    root_wsync=wsync:/var/tmp \
+    data_wsync=wsync:/data/home/<user>/.cache
+```
+
+<Code code={iostallProbe} lang="python" title="iostall_probe.py" />
+
+## 付録C：AF_ALGによるドライバのベンチマーク
+
+`AF_ALG`ソケットを特定の暗号ドライバ名にバインドし、固定した1つのA76コア上で、一定サイズのリクエストの復号にかかる時間を測ります。Pythonの呼び出しごとのオーバーヘッド（約4 µs）によって小さなリクエストの数字は頭打ちになるので、512 BでのCEの結果は下限値です。
+
+<Code code={xtsBench} lang="python" title="xts_bench.py" />

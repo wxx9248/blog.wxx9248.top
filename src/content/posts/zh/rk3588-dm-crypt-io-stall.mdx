@@ -1,0 +1,220 @@
+---
+title: RK3588 NAS上的dm-crypt I/O卡顿问题
+date: 2026-11-26
+tags: [Linux, dm-crypt, RK3588, ARM64, 性能]
+---
+
+import { Code } from "astro-expressive-code/components";
+import commands from "@/snippets/rk3588-dm-crypt-io-stall/commands.sh?raw";
+import iostallProbe from "@/snippets/rk3588-dm-crypt-io-stall/iostall_probe.py?raw";
+import xtsBench from "@/snippets/rk3588-dm-crypt-io-stall/xts_bench.py?raw";
+
+## 0x00 太长不看
+
+在我的Radxa ROCK 5 ITX（RK3588，运行Armbian）上，只要从LUKS加密的USB磁盘拷出或向其拷入大文件，另一块不相关的磁盘（板载eMMC）的I/O就会变得极慢。htop显示有一个核心的内核态占用达到100%。
+
+原来，dm-crypt用的是SoC的硬件加密引擎（`rk_crypto2`，驱动名`xts-aes-rk2`），而不是CPU的ARMv8 AES指令（`xts-aes-ce`）。两者的优先级同为300，而硬件驱动在平局中胜出。这个LUKS卷使用512字节的加密扇区，每个扇区都会变成一个硬件任务和一次中断，并且全部经过同一个内核线程。这个线程落到了CPU0上，而CPU0还以相同的实时优先级运行着eMMC的中断处理程序，于是文件系统的I/O完成处理只能排在它后面等待。
+
+解决方法是`blacklist rk_crypto2`，然后重启。
+
+## 0x01 环境
+
+| 项目         | 值                                                                                                         |
+| ------------ | ---------------------------------------------------------------------------------------------------------- |
+| 主板         | Radxa ROCK 5 ITX，Rockchip RK3588（CPU0-3：Cortex-A55 @ 1.8 GHz，CPU4-7：Cortex-A76 @ 2.4 GHz），24 GB内存 |
+| 系统/内核    | Armbian 26.11.3（Debian trixie），`6.18.44-current-rockchip64`                                             |
+| `/`          | 8 GB eMMC（`mmcblk0`），ext4                                                                               |
+| `/data`      | 三星870 EVO 1 TB，SATA（经PCIe的AHCI），ext4                                                               |
+| `/storage`   | 西数22 TB机械硬盘，SATA（第二个AHCI控制器），ext4                                                          |
+| `/encrypted` | 西数2 TB 2.5英寸USB 3.0机械硬盘，LUKS2（dm-crypt，`aes-xts-plain64`），ext4                                |
+
+## 0x02 问题描述
+
+从`/encrypted`向`/storage`拷贝大文件时，其他磁盘的I/O会变得很慢，尤其是`/`。htop显示有一个CPU的内核态占用为100%。参与拷贝的两块磁盘都和eMMC没有关系，那为什么访问`/`会卡住呢？
+
+## 0x03 排查过程
+
+### 谁连在哪里
+
+`lsblk`显示加密卷位于一块USB磁盘上。结合`/proc/interrupts`和`/proc/irq/*/effective_affinity_list`可以看到，eMMC、USB和加密引擎的中断全都落在CPU0上：
+
+| IRQ | 设备                              | 实际处理的CPU |
+| --- | --------------------------------- | ------------- |
+| 62  | `mmc0`                            | 0             |
+| 121 | `xhci-hcd:usb1`                   | 0             |
+| 177 | `rk-crypto`（硬件加密引擎）       | 0             |
+| 147 | `ahci[0000:01:00.0]`（SSD）       | 2             |
+| 160 | `ahci[0001:11:00.0]`（22 TB硬盘） | 5             |
+
+两个SATA控制器接在PCIe上，使用MSI（Message Signaled Interrupts，消息信号中断，通过写内存而非物理中断线来发出信号）。内核在设置这类中断时，会把它们分散到各个CPU上。SoC的内置设备（eMMC、USB、加密引擎）则通过物理中断线连接到ARM的中断控制器GIC，Linux默认把这些中断全部发给CPU0。由于没有运行irqbalance，没有谁会去挪动它们，而CPU0又恰好是A55小核之一。
+
+### dm-crypt用的是哪个AES实现
+
+`/proc/crypto`列出了`xts(aes)`的三个实现：
+
+```plain
+driver   : xts-aes-rk2      module : rk_crypto2   priority : 300   refcnt : 2   async : yes
+driver   : xts-aes-ce       module : kernel       priority : 300   refcnt : 2   async : no
+driver   : xts-aes-neonbs   module : kernel       priority : 250   refcnt : 1   async : no
+```
+
+其中两个的优先级同为300。dm-crypt到底用了哪个，可以从内核日志里看出来。以下是`systemd-cryptsetup`打开加密卷时的日志：
+
+```plain
+rk2-crypto fe370000.crypto: will run requests pump with realtime priority
+rk2-crypto fe370000.crypto: Register xts(aes) as xts-aes-rk2
+...
+systemd[1]: Starting systemd-cryptsetup@encrypted.service - Cryptography Setup for encrypted...
+rk2-crypto fe370000.crypto: Fallback for xts-aes-rk2 is xts-aes-ce
+```
+
+这说明dm-crypt运行在硬件引擎上，ARMv8 Crypto Extensions的代码只是它的后备。
+
+这份日志里还有一行值得注意：“will run requests pump with realtime priority”。这个驱动使用了内核的`crypto_engine`框架，并设置了`rt = true`，框架会为每个引擎创建一个内核线程，并将其设为`SCHED_FIFO`。用`ps`可以确认：
+
+```plain
+  PID CLS RTPRIO PSR COMMAND
+  584  FF     50   1 fe370000.crypto-engine
+  106  FF     50   0 irq/62-mmc0          <- eMMC's threaded IRQ handler, pinned to CPU0
+```
+
+调度类相同，优先级也相同。在`SCHED_FIFO`下，一个任务不能抢占另一个同优先级的可运行任务。
+
+### 露出马脚的中断计数
+
+开机5小时19分钟后，`rk-crypto`中断已经触发了47,034,026次，全部在CPU0上。
+
+加密卷的逻辑块大小（`/sys/block/dm-0/queue/logical_block_size`）是512字节，说明这个LUKS2卷使用512字节的加密扇区。dm-crypt会为每个加密扇区提交一个加密请求，所以在使用硬件引擎时，每512字节就对应一个DMA任务和一次完成中断。
+
+4700万次中断 × 512字节，约等于24 GB的解密数据，对于几次大文件拷贝加上后台读取来说是合理的。但是，要达到普通的100 MB/s，引擎每秒就需要处理约20万个任务和中断。这样的速率是无法维持的，也已经暗示了下文的吞吐量问题。
+
+### 测试1：只读
+
+我写了一个小的探测脚本（附录B）。它依次经过基线、负载和恢复三个阶段，每秒采样一次：从`/proc/stat`读取各CPU的时间，从`/proc/interrupts`读取各CPU的中断速率，从`/proc/*/task/*/stat`找出最忙的线程。与此同时，另有独立的进程测量`/`（eMMC）和`/data`（SSD，作为对照）上4K `O_DIRECT`随机读的延迟。
+
+负载是用`dd`加上`iflag=direct`，把加密磁盘上的一个大文件读到`/dev/null`。
+
+`/`的延迟没有问题：负载下的p99为0.45 ms，基线为0.66 ms。负载下甚至还略好一些，因为`ondemand`调速器提高了CPU频率。`rk-crypto`每秒触发约40,000次中断，全部在CPU0上，CPU0约有10%的时间花在硬中断上。`fe370000.crypto-engine`线程则始终占用CPU1的60%到65%。
+
+吞吐量为18.7 MB/s。40,000 × 512字节约为20 MB/s，数字对得上。
+
+所以，单靠解密还不足以拖累`/`，至少这一次没有。
+
+### 测试2：真实拷贝
+
+第二次测试中，我给探测脚本增加了几项：`/`和`/data`上的4K `write + fdatasync`探测、`/`上的冷缓冲读探测、脏页和回写内存，以及各磁盘的吞吐量。负载是真实的`cp`，从加密的USB磁盘拷贝到22 TB硬盘，持续45秒。
+
+拷贝开始约12秒后，出现了这样的情况：
+
+```plain
+ t      | CPU0                      | hottest threads
+ 20.8s  | sy=  3 irq= 10 idle= 79   | fe370000.crypto-engine[cpu3] 68%
+ 21.8s  | sy=  3 irq= 10 idle= 72   | fe370000.crypto-engine[cpu3] 66%
+ 22.8s  | sy= 60 irq= 12 idle= 12   | fe370000.crypto-engine[cpu0] 68%, kworker/0:3H-mmc_complete[cpu0] 13%
+ 23.8s  | sy= 85 irq= 14 idle=  0   | fe370000.crypto-engine[cpu0] 68%, kworker/0:3H-mmc_complete[cpu0] 18%
+ ...    | (stays like this until the copy is stopped)
+```
+
+加密引擎的请求泵（request pump）线程从CPU3迁移到了CPU0，并且在余下的拷贝过程中一直留在那里。从这时起，CPU0就保持在85% sys、14% irq、0% idle。eMMC的完成处理线程（`kworker/0:3H-mmc_complete`）也出现在CPU0上争抢时间；eMMC的中断速率从约250次/秒降到了约100次/秒，因为`/`上的每次探测操作耗时更长，完成的次数也就更少了。
+
+以下是整个45秒负载阶段的探测延迟，单位为ms。其中大约后半段时间，引擎线程运行在CPU0上。
+
+| 探测项                                               | 基线 p50 / p90 / p99 / max | 拷贝期间 p50 / p90 / p99 / max              |
+| ---------------------------------------------------- | -------------------------- | ------------------------------------------- |
+| `/` 4K O_DIRECT读                                    | 0.51 / 0.70 / 1.70 / 3.45  | 0.38 / **61.1** / **92.0** / **193.0**      |
+| `/` 64K冷缓冲读                                      | 0.57 / 1.17 / 1.78 / 3.29  | 0.05 / **20.5** / **22.1** / **173.9**      |
+| `/` 4K write + fdatasync                             | 3.15 / 4.08 / 4.71 / 4.71  | **20.6** / **40.9** / **142.0** / **153.9** |
+| `/data` 4K write + fdatasync（对照：SSD，IRQ在CPU2） | 3.13 / 4.07 / 4.38 / 4.38  | 0.95 / 2.27 / 2.73 / 3.26                   |
+
+这些数据还排除了其他几种解释。这和脏页限流无关：脏页内存从未超过约430 MB，远低于`dirty_background_ratio`（10%），而且硬盘会以短时突发的方式把它们写回，何况源磁盘也只能提供约21 MB/s。这也不是全局性的I/O问题，因为作为对照的SSD探测没有受到影响；也不是目标磁盘的问题，因为`/storage`大部分时间都是空闲的。
+
+这也解释了为什么问题看起来是随机出现的：只有当请求泵线程被调度到CPU0上时才会发生，而在测试1中，这个线程碰巧一直待在CPU1上。
+
+### 对比两个驱动的性能
+
+`AF_ALG`套接字允许用户态程序使用内核的加密功能，而且可以绑定到指定的驱动名，而不是通用的算法名。这样就可以直接对比`xts-aes-ce`和`xts-aes-rk2`的性能（附录C）。以下是单线程绑定在一个A76核心上、使用AES-256-XTS的结果：
+
+| 请求大小 | `xts-aes-ce`（CPU）                                   | `xts-aes-rk2`（硬件）                     |
+| -------- | ----------------------------------------------------- | ----------------------------------------- |
+| 512 B    | ≥ 123 MB/s（240k请求/秒，受限于Python的单次调用开销） | **14.5 MB/s**（28k请求/秒，约35 µs/请求） |
+| 4 KiB    | 619 MB/s                                              | 614 MB/s                                  |
+| 64 KiB   | 1221 MB/s                                             | 1224 MB/s                                 |
+
+rk2在4K和64K下的数字和CE几乎完全一致，这表明这些请求走的可能是驱动的软件后备实现，并没有用到硬件。
+
+## 0x04 解决方案
+
+```sh
+echo 'blacklist rk_crypto2' | sudo tee /etc/modprobe.d/blacklist-rk-crypto2.conf
+sudo reboot
+```
+
+重启之后：
+
+```plain
+$ lsmod | grep rk_crypto            # nothing
+$ grep rk-crypto /proc/interrupts    # nothing
+$ awk 'BEGIN{RS="";FS="\n"} /name *: xts\(aes\)/' /proc/crypto | grep -E '^(driver|refcnt)'
+driver       : xts-aes-neonbs
+refcnt       : 1
+driver       : xts-aes-ce
+refcnt       : 2                     # in use by dm-crypt
+$ ps -eo pid,cls,psr,comm | grep kcryptd
+  375  TS   1 kworker/u32:49-kcryptd-253:0-1
+  376  TS   6 kworker/u32:50-kcryptd-253:0-1
+  ...  (normal CFS workers spread across CPUs)
+```
+
+## 0x05 结果验证
+
+我用同样的文件和同样的探测项，重新跑了同样的测试。
+
+吞吐量：
+
+|                                | MB/s                |
+| ------------------------------ | ------------------- |
+| 解密后，修复前（硬件引擎）     | 18.7                |
+| 解密后，修复后（`xts-aes-ce`） | 83.1 / 83.0（两次） |
+| 裸设备`/dev/sda1`              | 88.4                |
+
+现在瓶颈变成了USB磁盘，解密的开销约为6%。
+
+探测延迟：
+
+| 探测项                       | 基线 p50 / p90 / p99 / max | 拷贝期间 p50 / p90 / p99 / max |
+| ---------------------------- | -------------------------- | ------------------------------ |
+| `/` 4K O_DIRECT读            | 0.63 / 0.80 / 1.55 / 2.20  | 0.43 / 0.52 / **0.83** / 5.45  |
+| `/` 64K冷缓冲读              | 1.06 / 1.46 / 3.12 / 3.72  | 0.84 / 1.12 / **1.52** / 2.26  |
+| `/` 4K write + fdatasync     | 3.94 / 5.28 / 6.39 / 6.39  | 1.02 / 2.69 / **3.27** / 4.01  |
+| `/data` 4K write + fdatasync | 3.78 / 4.38 / 8.13 / 8.13  | 1.13 / 2.79 / 3.17 / 6.68      |
+
+`cp`在45秒内拷贝了3.82 GB（约85 MB/s），而之前只有0.94 GB（约21 MB/s）。解密由`kcryptd`工作线程完成，每个占用6%到19%，分散在全部八个核心上，既没有实时线程，也没有哪个核心特别繁忙。由于源磁盘的读取速度变成了原来的四倍，脏页内存的峰值达到了约2.1 GB，22 TB硬盘以约280 MB/s的突发速度将其写回。限流仍然没有发生，`/`的延迟也一直很低。
+
+## 附录A：使用的命令
+
+<Code code={commands} lang="sh" />
+
+在对比裸设备和解密后的吞吐量时，需要把文件偏移换算成裸设备偏移：`filefrag -v <文件>`会给出区段（extent）所在的物理块号，将其乘以4096，再加上LUKS2的数据偏移（默认为16 MiB）即可。
+
+## 附录B：探测脚本
+
+脚本在基线阶段结束后启动负载命令，在负载阶段结束后将其停止，然后输出每秒的时间线，以及各阶段的延迟百分位数。开头的`IRQS`表是按照这块板子在`/proc/interrupts`里的IRQ编号写死的，在其他机器上使用时需要修改。
+
+探测项有三种：`dread:<文件>`进行4K O_DIRECT随机读；`bread:<文件>`先用`posix_fadvise(DONTNEED)`清除一段64K范围的缓存，再进行缓冲读，所以要选一个没有被任何进程mmap的文件；`wsync:<目录>`在该目录下的临时文件里进行4K写入 + `fdatasync`。
+
+```sh
+# usage: iostall_probe.py BASE_S LOAD_S POST_S 'LOAD_CMD' NAME=KIND:PATH ...
+python3 iostall_probe.py 10 45 15 'cp /encrypted/<big file> /storage/<user>/.iostall-test/' \
+    root_dread=dread:/usr/lib/aarch64-linux-gnu/libLLVM.so.19.1 \
+    root_bread=bread:/usr/lib/firmware/<some large unmapped file> \
+    root_wsync=wsync:/var/tmp \
+    data_wsync=wsync:/data/home/<user>/.cache
+```
+
+<Code code={iostallProbe} lang="python" title="iostall_probe.py" />
+
+## 附录C：AF_ALG驱动性能测试
+
+这个脚本把`AF_ALG`套接字绑定到指定的加密驱动名，并在一个固定的A76核心上测量解密固定大小请求所需的时间。Python的单次调用开销（约4 µs）限制了小请求的成绩，所以CE在512 B下的结果只是一个下限。
+
+<Code code={xtsBench} lang="python" title="xts_bench.py" />
