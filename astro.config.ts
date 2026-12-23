@@ -20,16 +20,7 @@ export default defineConfig({
   integrations: [
     vue(),
     // Must come before mdx() so it also handles code blocks in .mdx files
-    expressiveCode({
-      styleOverrides: {
-        borderColor: "var(--color-border-default)",
-        codeFontFamily: "var(--font-mono)",
-        uiFontFamily: "var(--font-mono)"
-      },
-      themeCssSelector: (theme) => `[data-theme='${theme.type}']`,
-      themes: ["github-dark", "github-light"],
-      useDarkModeMediaQuery: true
-    }),
+    expressiveCode(),
     mdx(),
     devRedirects(),
     giscusConfigCheck(),

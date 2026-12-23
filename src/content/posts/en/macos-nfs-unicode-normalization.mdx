@@ -1,0 +1,97 @@
+---
+title: "Finder Hides Half My NAS: Unicode Normalization over NFS on macOS"
+date: 2026-11-26
+tags: [macOS, NFS, Unicode, encoding]
+---
+
+import { Code } from "astro-expressive-code/components";
+import statNfdNames from "@/snippets/macos-nfs-unicode-normalization/stat_nfd_names.py?raw";
+
+## 0x00 TL;DR
+
+I mounted my Linux NAS on a Mac over NFSv4, and Finder quietly left out a big part of it. In my media library, a lot of my collections never showed up in Finder, while `ls` listed all of them.
+
+The cause is Unicode normalization. The Linux side stores file names in NFC, but macOS converts path names to NFD before it looks them up. The NFD lookup then fails with "no such file or directory", and Finder silently drops those entries.
+
+Only names containing characters that have a decomposed form are affected, such as accented Latin letters (é, ë, ü) and Japanese kana with voicing marks (ガ, ド, ズ, ブ, ぱ).
+
+## 0x01 Symptoms
+
+The shared directory mounts without any errors, and `ls` shows all the files, but macOS Finder shows only some of the entries in a folder and at first it looks random which ones go missing.
+
+One folder, for example, had 12 sub-folders. Terminal listed all of them, and Finder only showed 6:
+
+| Folder name                      | Shown in Finder?                               |
+| -------------------------------- | ---------------------------------------------- |
+| `BanG Dream!`                    | Yes                                            |
+| `ウマ娘`                         | Yes                                            |
+| `お兄ちゃんはおしまい！`         | Yes                                            |
+| `咲-Saki-`                       | Yes                                            |
+| `ヤニねこ`                       | Yes                                            |
+| `ぼっち・ざ・ろっく！`           | Yes (stored as NFD, which is quite unexpected) |
+| `ガールズバンドクライ`           | No                                             |
+| `ガラスの花と壊す世界`           | No                                             |
+| `けものフレンズ`                 | No                                             |
+| `ブルーアーカイブ The Animation` | No                                             |
+| `小林さんちのメイドラゴン`       | No                                             |
+| `魔法少女まどか☆マギカ`          | No                                             |
+
+Every missing name contains a voiced kana (ガ, ズ, ブ, ド, ど).
+
+## 0x02 Background: NFC and NFD
+
+Unicode can encode characters in two ways:
+
+| Form             | `ガ` encoded as                                  | UTF-8 bytes         |
+| ---------------- | ------------------------------------------------ | ------------------- |
+| NFC (composed)   | U+30AC `ガ`                                      | `E3 82 AC`          |
+| NFD (decomposed) | U+30AB `カ` + U+3099 combining voiced sound mark | `E3 82 AB E3 82 99` |
+
+Both look the same on screen, but the underlying bytes are different.
+
+Linux filesystems (ext4, btrfs and so on) treat file names as raw bytes. Whatever bytes a program wrote are what gets stored, and in practice that's almost always NFC.
+
+macOS has historically preferred NFD. HFS+ forced names into a variant of NFD, and Foundation's `fileSystemRepresentation`, which most Cocoa apps use to turn a path string into bytes, produces NFD. APFS keeps names as given but ignores the normalization form when it matches them, so on a local disk you never notice any of this.
+
+Over NFS, though, the macOS client sends those NFD bytes straight to a Linux server that compares names byte for byte.
+
+## 0x03 Confirming the Theory
+
+To test this, I took each name the server returns, converted it to NFD, and called `stat()` on it through the NFS mount:
+
+<Code code={statNfdNames} lang="python" />
+
+Output:
+
+```plain
+けものフレンズ: stat(NFD name) -> No such file or directory
+ガラスの花と壊す世界: stat(NFD name) -> No such file or directory
+ガールズバンドクライ: stat(NFD name) -> No such file or directory
+ブルーアーカイブ The Animation: stat(NFD name) -> No such file or directory
+小林さんちのメイドラゴン: stat(NFD name) -> No such file or directory
+魔法少女まどか☆マギカ: stat(NFD name) -> No such file or directory
+```
+
+These are exactly the six folders Finder hides. It also explains why `ぼっち・ざ・ろっく！` was visible even though it contains voiced kana. That folder could have been created from a Mac at some point, so the server already had it stored as NFD.
+
+## 0x04 What Options Do We Have
+
+### Rename Everything to NFD on the Server
+
+```bash
+convmv -r -f utf8 -t utf8 --nfd --notest /storage/path
+```
+
+That makes Finder happy, but changing all filenames on the whole server for one client is not quite what I want. Also, anything created on the Linux side later is stored as NFC, so I'll have to re-run the conversion periodically. Meanwhile, Linux tools that match names by exact bytes, like scripts and `grep` on paths, can now fail in the other direction. Plus, NFD takes more bytes to store as well.
+
+I kept NFC as the canonical form on the server and renamed the handful of stray NFD names to NFC, so the whole share now uses one form.
+
+### Use SMB Instead of NFS
+
+macOS SMB client can handle NFC names correctly, and it can conveniently mount SMB connection as a filesystem (`smbfs`):
+
+```plain
+//wxx9248@nas.local/storage on /Volumes/storage (smbfs, nodev, nosuid, mounted by wxx9248)
+```
+
+Therefore, there is no need to use NFS anymore, since on macOS SMB can also be the "first class citizen".

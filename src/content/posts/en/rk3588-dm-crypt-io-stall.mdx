@@ -1,0 +1,220 @@
+---
+title: "dm-crypt I/O Stall on an RK3588 NAS"
+date: 2026-11-26
+tags: [Linux, dm-crypt, RK3588, ARM64, performance]
+---
+
+import { Code } from "astro-expressive-code/components";
+import commands from "@/snippets/rk3588-dm-crypt-io-stall/commands.sh?raw";
+import iostallProbe from "@/snippets/rk3588-dm-crypt-io-stall/iostall_probe.py?raw";
+import xtsBench from "@/snippets/rk3588-dm-crypt-io-stall/xts_bench.py?raw";
+
+## 0x00 TL;DR
+
+On my Radxa ROCK 5 ITX (RK3588, running Armbian), copying a large file to/from a LUKS-encrypted USB disk made I/O extremely slow on an unrelated disk (an onboard eMMC). htop showed one core pinned at 100% kernel time.
+
+dm-crypt turned out to be using the SoC's hardware crypto engine (`rk_crypto2`, driver `xts-aes-rk2`) instead of the CPU's ARMv8 AES instructions (`xts-aes-ce`). Both have the same priority 300, and the hardware driver won the tie. The LUKS volume uses 512-byte encryption sectors, and each sector became one hardware job and one interrupt, all going through a single kernel thread. That thread landed on CPU0, which also runs the eMMC's interrupt handler at the same realtime priority, therefore the filesystem's I/O completions had to wait behind it.
+
+The fix was `blacklist rk_crypto2` and a reboot.
+
+## 0x01 Setup
+
+| Item         | Value                                                                                                     |
+| ------------ | --------------------------------------------------------------------------------------------------------- |
+| Board        | Radxa ROCK 5 ITX, Rockchip RK3588 (CPU0-3: Cortex-A55 @ 1.8 GHz, CPU4-7: Cortex-A76 @ 2.4 GHz), 24 GB RAM |
+| OS / kernel  | Armbian 26.11.3 (Debian trixie), `6.18.44-current-rockchip64`                                             |
+| `/`          | 8 GB eMMC (`mmcblk0`), ext4                                                                               |
+| `/data`      | Samsung 870 EVO 1 TB, SATA (AHCI over PCIe), ext4                                                         |
+| `/storage`   | WD 22 TB HDD, SATA (second AHCI controller), ext4                                                         |
+| `/encrypted` | WD 2 TB 2.5" USB 3.0 HDD, LUKS2 (dm-crypt, `aes-xts-plain64`), ext4.                                      |
+
+## 0x02 Symptom
+
+Copying a large file from `/encrypted` to `/storage` made I/O on the other disks very slow, `/` in particular. htop showed one CPU at 100% kernel time. Neither disk in the copy has anything to do with the eMMC, so why would access to `/` stall?
+
+## 0x03 Investigation
+
+### Who Is Wired to What
+
+`lsblk` showed that the encrypted volume sits on a USB disk. `/proc/interrupts` together with `/proc/irq/*/effective_affinity_list` showed that the eMMC, USB and crypto interrupts all land on CPU0:
+
+| IRQ | Device                               | Effective CPU |
+| --- | ------------------------------------ | ------------- |
+| 62  | `mmc0`                               | 0             |
+| 121 | `xhci-hcd:usb1`                      | 0             |
+| 177 | `rk-crypto` (hardware crypto engine) | 0             |
+| 147 | `ahci[0000:01:00.0]` (SSD)           | 2             |
+| 160 | `ahci[0001:11:00.0]` (22 TB HDD)     | 5             |
+
+The two SATA controllers sit behind PCIe and signal with MSI (Message Signaled Interrupts, which are memory writes rather than wired lines). The kernel spreads those across CPUs when it sets them up. The SoC's built-in devices (eMMC, USB, crypto) use wired interrupt lines into the GIC, ARM's interrupt controller, and Linux sends all of those to CPU0 by default. With no irqbalance running, nothing moves them, and CPU0 is also one of the little A55 cores.
+
+### Which AES Implementation Is dm-crypt Using?
+
+`/proc/crypto` listed three providers of `xts(aes)`:
+
+```plain
+driver   : xts-aes-rk2      module : rk_crypto2   priority : 300   refcnt : 2   async : yes
+driver   : xts-aes-ce       module : kernel       priority : 300   refcnt : 2   async : no
+driver   : xts-aes-neonbs   module : kernel       priority : 250   refcnt : 1   async : no
+```
+
+Two of them tie at priority 300. The kernel log shows which one dm-crypt got. Here it is at the moment `systemd-cryptsetup` opened the volume:
+
+```plain
+rk2-crypto fe370000.crypto: will run requests pump with realtime priority
+rk2-crypto fe370000.crypto: Register xts(aes) as xts-aes-rk2
+...
+systemd[1]: Starting systemd-cryptsetup@encrypted.service - Cryptography Setup for encrypted...
+rk2-crypto fe370000.crypto: Fallback for xts-aes-rk2 is xts-aes-ce
+```
+
+This shows dm-crypt was running on the hardware engine, with the ARMv8 Crypto Extensions code only as its fallback.
+
+The same log has another interesting line: "will run requests pump with realtime priority". The driver uses the kernel's `crypto_engine` framework with `rt = true`, which creates one kernel thread per engine and makes it `SCHED_FIFO`. A `ps` confirmed it:
+
+```plain
+  PID CLS RTPRIO PSR COMMAND
+  584  FF     50   1 fe370000.crypto-engine
+  106  FF     50   0 irq/62-mmc0          <- eMMC's threaded IRQ handler, pinned to CPU0
+```
+
+Same scheduling class, same priority. Under `SCHED_FIFO`, a task can't preempt another runnable task of equal priority.
+
+### The Interrupt Counter That Gave It Away
+
+After 5 h 19 min of uptime, the `rk-crypto` interrupt had fired 47,034,026 times, all on CPU0.
+
+The encrypted volume's logical block size (`/sys/block/dm-0/queue/logical_block_size`) was 512 bytes, which means the LUKS2 volume uses 512-byte encryption sectors. dm-crypt submits one cipher request per encryption sector, so with a hardware engine that's one DMA job and one completion interrupt for every 512 bytes.
+
+47 M interrupts × 512 B comes to about 24 GB of decrypted data, which is plausible for a few big copies plus background reads. At an ordinary 100 MB/s, though, the engine would need about 200,000 jobs and interrupts per second. That isn't a sustainable rate, and it already hints at the throughput problem below.
+
+### Test 1, Read Only
+
+I wrote a small probe script (Appendix B). It runs a baseline phase, a load phase and a recovery phase, and once a second it samples per-CPU time from `/proc/stat`, per-CPU IRQ rates from `/proc/interrupts`, and the hottest threads from `/proc/*/task/*/stat`. Meanwhile, separate processes measure 4K `O_DIRECT` random-read latency on `/` (eMMC) and on `/data` (SSD, as a control).
+
+The load was `dd` reading a big file on the encrypted disk into `/dev/null` with `iflag=direct`.
+
+Latency on `/` was fine: p99 was 0.45 ms under load against 0.66 ms at baseline. It was even a bit better under load, because the `ondemand` governor clocks the CPU up. `rk-crypto` fired about 40,000 IRQs per second, all on CPU0, which spent about 10% of its time in hardirq. The `fe370000.crypto-engine` thread used 60 to 65% of CPU1 the whole time.
+
+Throughput was 18.7 MB/s. 40,000 × 512 B is about 20 MB/s, so the numbers match.
+
+So decryption on its own wasn't enough to hurt `/`, at least this time.
+
+### Test 2, Real Copy
+
+For the second test, I extended the probe with a 4K `write + fdatasync` probe on `/` and `/data`, a cold buffered-read probe on `/`, dirty and writeback memory, and per-disk throughput. The load was a real `cp` from the encrypted USB disk to the 22 TB HDD, for 45 seconds.
+
+About 12 seconds into the copy, this happened:
+
+```plain
+ t      | CPU0                      | hottest threads
+ 20.8s  | sy=  3 irq= 10 idle= 79   | fe370000.crypto-engine[cpu3] 68%
+ 21.8s  | sy=  3 irq= 10 idle= 72   | fe370000.crypto-engine[cpu3] 66%
+ 22.8s  | sy= 60 irq= 12 idle= 12   | fe370000.crypto-engine[cpu0] 68%, kworker/0:3H-mmc_complete[cpu0] 13%
+ 23.8s  | sy= 85 irq= 14 idle=  0   | fe370000.crypto-engine[cpu0] 68%, kworker/0:3H-mmc_complete[cpu0] 18%
+ ...    | (stays like this until the copy is stopped)
+```
+
+The crypto pump thread migrated from CPU3 to CPU0 and stayed there for the rest of the copy. From then on, CPU0 sat at 85% sys and 14% irq with 0% idle. The eMMC's completion worker (`kworker/0:3H-mmc_complete`) showed up on CPU0 competing for time, and the eMMC IRQ rate dropped from about 250/s to about 100/s, because the probes on `/` were finishing fewer operations since each one took longer.
+
+Here are the probe latencies in ms over the whole 45-second load phase. Roughly the second half of it ran with the engine thread on CPU0.
+
+| Probe                                                    | Baseline p50 / p90 / p99 / max | During copy p50 / p90 / p99 / max           |
+| -------------------------------------------------------- | ------------------------------ | ------------------------------------------- |
+| `/` 4K O_DIRECT read                                     | 0.51 / 0.70 / 1.70 / 3.45      | 0.38 / **61.1** / **92.0** / **193.0**      |
+| `/` 64K cold buffered read                               | 0.57 / 1.17 / 1.78 / 3.29      | 0.05 / **20.5** / **22.1** / **173.9**      |
+| `/` 4K write + fdatasync                                 | 3.15 / 4.08 / 4.71 / 4.71      | **20.6** / **40.9** / **142.0** / **153.9** |
+| `/data` 4K write + fdatasync (control: SSD, IRQ on CPU2) | 3.13 / 4.07 / 4.38 / 4.38      | 0.95 / 2.27 / 2.73 / 3.26                   |
+
+The data also ruled out a few other explanations. Dirty-page throttling wasn't involved: dirty memory never went above about 430 MB, far below `dirty_background_ratio` (10%), and the HDD flushed it in short bursts. The source was only delivering about 21 MB/s anyway. It wasn't a global I/O problem because the SSD control probe was unaffected, and it wasn't the destination disk, since `/storage` was idle most of the time.
+
+This also explains why the problem looked random. It only happens while the crypto pump thread is scheduled on CPU0, and in test 1 the thread happened to stay on CPU1 the whole time.
+
+### Benchmarking the Two Drivers
+
+`AF_ALG` sockets let userspace programs use kernel crypto, and you can bind one to a specific driver name instead of the generic algorithm name. That makes it possible to benchmark `xts-aes-ce` against `xts-aes-rk2` directly (Appendix C). With a single thread pinned to an A76 core, using AES-256-XTS:
+
+| Request size | `xts-aes-ce` (CPU)                                          | `xts-aes-rk2` (hardware)                  |
+| ------------ | ----------------------------------------------------------- | ----------------------------------------- |
+| 512 B        | ≥ 123 MB/s (240k req/s, capped by Python per-call overhead) | **14.5 MB/s** (28k req/s, ~35 µs/request) |
+| 4 KiB        | 619 MB/s                                                    | 614 MB/s                                  |
+| 64 KiB       | 1221 MB/s                                                   | 1224 MB/s                                 |
+
+The 4K and 64K numbers for rk2 match CE almost exactly, which suggests those requests went to the driver's software fallback and didn't use the hardware.
+
+## 0x04 The Fix
+
+```sh
+echo 'blacklist rk_crypto2' | sudo tee /etc/modprobe.d/blacklist-rk-crypto2.conf
+sudo reboot
+```
+
+After the reboot:
+
+```plain
+$ lsmod | grep rk_crypto            # nothing
+$ grep rk-crypto /proc/interrupts    # nothing
+$ awk 'BEGIN{RS="";FS="\n"} /name *: xts\(aes\)/' /proc/crypto | grep -E '^(driver|refcnt)'
+driver       : xts-aes-neonbs
+refcnt       : 1
+driver       : xts-aes-ce
+refcnt       : 2                     # in use by dm-crypt
+$ ps -eo pid,cls,psr,comm | grep kcryptd
+  375  TS   1 kworker/u32:49-kcryptd-253:0-1
+  376  TS   6 kworker/u32:50-kcryptd-253:0-1
+  ...  (normal CFS workers spread across CPUs)
+```
+
+## 0x05 Verification After the Fix
+
+I ran the same tests on the same file with the same probes.
+
+Throughput:
+
+|                                     | MB/s                   |
+| ----------------------------------- | ---------------------- |
+| Decrypted, before (hardware engine) | 18.7                   |
+| Decrypted, after (`xts-aes-ce`)     | 83.1 / 83.0 (two runs) |
+| Raw `/dev/sda1`                     | 88.4                   |
+
+The USB disk is now the bottleneck, and decryption costs about 6%.
+
+Probe latencies:
+
+| Probe                        | Baseline p50 / p90 / p99 / max | During copy p50 / p90 / p99 / max |
+| ---------------------------- | ------------------------------ | --------------------------------- |
+| `/` 4K O_DIRECT read         | 0.63 / 0.80 / 1.55 / 2.20      | 0.43 / 0.52 / **0.83** / 5.45     |
+| `/` 64K cold buffered read   | 1.06 / 1.46 / 3.12 / 3.72      | 0.84 / 1.12 / **1.52** / 2.26     |
+| `/` 4K write + fdatasync     | 3.94 / 5.28 / 6.39 / 6.39      | 1.02 / 2.69 / **3.27** / 4.01     |
+| `/data` 4K write + fdatasync | 3.78 / 4.38 / 8.13 / 8.13      | 1.13 / 2.79 / 3.17 / 6.68         |
+
+`cp` moved 3.82 GB in 45 seconds (about 85 MB/s), up from 0.94 GB (about 21 MB/s). Decryption ran in `kcryptd` workers at 6 to 19% each, spread across all eight cores, with no RT thread and no hot core. Because the source is now four times faster, dirty memory peaked at about 2.1 GB, and the 22 TB HDD flushed it in bursts of about 280 MB/s. There was still no throttling, and latency on `/` stayed low.
+
+## Appendix A: Commands I Used
+
+<Code code={commands} lang="sh" />
+
+To map a file offset to a raw-device offset for the raw-versus-decrypted comparison, `filefrag -v <file>` gives the physical block of the extent. Multiply it by 4096, then add the LUKS2 data offset (16 MiB by default).
+
+## Appendix B: The Probe Script
+
+The script starts the load command after the baseline phase, stops it after the load phase, and prints a per-second timeline plus latency percentiles for each phase. The `IRQS` table at the top is hard-coded to this board's IRQ numbers from `/proc/interrupts`, so adjust it for other machines.
+
+There are three kinds of probe. `dread:<file>` does 4K O_DIRECT random reads. `bread:<file>` evicts a 64K range with `posix_fadvise(DONTNEED)` and then reads it buffered, so use a file nobody has mmapped. `wsync:<dir>` does a 4K write + `fdatasync` into a scratch file in that directory.
+
+```sh
+# usage: iostall_probe.py BASE_S LOAD_S POST_S 'LOAD_CMD' NAME=KIND:PATH ...
+python3 iostall_probe.py 10 45 15 'cp /encrypted/<big file> /storage/<user>/.iostall-test/' \
+    root_dread=dread:/usr/lib/aarch64-linux-gnu/libLLVM.so.19.1 \
+    root_bread=bread:/usr/lib/firmware/<some large unmapped file> \
+    root_wsync=wsync:/var/tmp \
+    data_wsync=wsync:/data/home/<user>/.cache
+```
+
+<Code code={iostallProbe} lang="python" title="iostall_probe.py" />
+
+## Appendix C: AF_ALG Driver Benchmark
+
+This binds `AF_ALG` sockets to specific crypto driver names and times decryption of fixed-size requests on one pinned A76 core. Python's per-call overhead (~4 µs) caps the small-request numbers, so the CE result at 512 B is a lower bound.
+
+<Code code={xtsBench} lang="python" title="xts_bench.py" />

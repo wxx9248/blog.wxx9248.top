@@ -49,6 +49,15 @@ Inside a post:
   ```
 
 - **Code:** fenced code blocks with a language get highlighting, a copy button and a frame. A `title="…"` after the language adds a file-tab title.
+- **Shared code:** a script that every language version shows goes in `src/snippets/<slug>/` as a real file, so there is only one copy. Import it into an `.mdx` post:
+
+  ```mdx
+  import { Code } from "astro-expressive-code/components";
+  import script from "@/snippets/<slug>/script.py?raw";
+
+  <Code code={script} lang="python" title="script.py" />
+  ```
+
 - **Headings:** start at `##`; the post title is the page's only `#`.
 - **Line breaks:** a single newline doesn't break the line; end the line with `\` to force one.
 - **Files:** images and downloads go in `public/assets/<slug>/`, with no subfolders, linked as `/assets/<slug>/<file>`. Audio, video and anything over 25 MiB go in the `blog` bucket in Oracle Object Storage as `storage/<slug>/<file>`, linked as `/storage/<slug>/<file>`, because Cloudflare rejects bigger files and ignores the `Range` requests that seeking needs. `public/_redirects` sends that path to the bucket, and `pnpm dev` follows it too.
@@ -94,6 +103,7 @@ src/
   pages/                 one route per page type, for every language
   scripts/               browser scripts, in the same groups as lib/, plus theme.ts
   styles/                tokens.css (design tokens), media.css (breakpoints), global.css
+  snippets/<slug>/       code files shared by every language version of a post
   widgets/               Vue demo widgets
 tests/
   unit/                  Vitest
