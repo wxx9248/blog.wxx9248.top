@@ -33,6 +33,11 @@
   font-weight: 400;
 }
 
+/* Code blocks are spaced like paragraphs, so two in a row don't touch */
+.prose .expressive-code {
+  margin-block: var(--text-body);
+}
+
 /* Wide content scrolls inside its own box so the page never does */
 .prose pre,
 .prose .katex-display {
